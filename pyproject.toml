@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 dependencies = [
     "av>=19.0.2",
     "opencv-python>=5.0.0.93",
+    "sounddevice>=0.5.6",
 ]
 
 [project.scripts]
