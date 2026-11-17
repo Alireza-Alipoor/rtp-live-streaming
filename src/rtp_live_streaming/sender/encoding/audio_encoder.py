@@ -48,8 +48,12 @@ class EncodedAudioPacket:
             raise TypeError("data must be bytes")
         if not self.data:
             raise ValueError("encoded packet data cannot be empty")
+        if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, int):
+            raise ValueError("timestamp must be an unsigned 32-bit integer")
         if not 0 <= self.timestamp <= 0xFFFFFFFF:
             raise ValueError("timestamp must be an unsigned 32-bit integer")
+        if isinstance(self.samples, bool) or not isinstance(self.samples, int):
+            raise ValueError("samples must be a positive integer")
         if self.samples <= 0:
             raise ValueError("samples must be a positive integer")
 
