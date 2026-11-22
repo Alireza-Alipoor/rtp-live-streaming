@@ -58,6 +58,11 @@ class _AudioOutput:
         self.codec = codec
         self.channels = channels if codec == Codec.OPUS else 1
         self.sample_rate = 48_000 if codec == Codec.OPUS else 8_000
+        self._resampler = self._av.AudioResampler(
+            format="s16",
+            layout="mono" if self.channels == 1 else "stereo",
+            rate=self.sample_rate,
+        )
         self._output = None
         if playback:
             try:
@@ -88,9 +93,9 @@ class _AudioOutput:
             raise RuntimeError(f"Audio decode failed: {exc}") from exc
 
         for frame in frames:
-            normalized_frames = self._resampler.resample(frame)
+            resampled_frames = self._resampler.resample(frame)
 
-            for normalized in normalized_frames:
+            for normalized in resampled_frames:
                 samples = normalized.to_ndarray()
 
                 if normalized.format.is_planar:
@@ -98,7 +103,7 @@ class _AudioOutput:
                 else:
                     samples = samples.reshape(-1, self.channels)
 
-                samples = np.ascontiguousarray(samples)
+                samples = np.ascontiguousarray(samples, dtype=np.int16)
 
                 self.frames_decoded += 1
                 self.samples_played += int(samples.shape[0])
