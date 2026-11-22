@@ -153,7 +153,7 @@ class VideoDecoder:
                 raise TypeError(f"NAL unit at index {index} must be bytes")
             if not nal:
                 raise ValueError(f"NAL unit at index {index} cannot be empty")
-            if nal.startswith((b"\\x00\\x00\\x01", ANNEX_B_START_CODE)):
+            if nal.startswith((b"\x00\x00\x01", ANNEX_B_START_CODE)):
                 raise ValueError(
                     f"NAL unit at index {index} already contains an Annex-B start code"
                 )
