@@ -27,8 +27,8 @@ from rtp_live_streaming.sender.capture.video import WebcamCapture
 from rtp_live_streaming.sender.encoding.audio_encoder import AudioEncoder
 from rtp_live_streaming.sender.encoding.video_encoder import VideoEncoder
 from rtp_live_streaming.sender.packetization.h264 import packetize_access_unit
+from rtp_live_streaming.sender.packetization.opus import packetize_packet
 from rtp_live_streaming.sender.packetization.pcmu import packetize_audio
-from rtp_live_streaming.sender.packetization.upus import packetize_packet
 from rtp_live_streaming.sender.packetization.vp8 import packetize_frame
 from rtp_live_streaming.sender.rtcp_sender import RTCPSender
 from rtp_live_streaming.sender.rtp_sender import RTPSender
