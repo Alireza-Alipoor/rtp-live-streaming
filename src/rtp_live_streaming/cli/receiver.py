@@ -88,24 +88,23 @@ class _AudioOutput:
             raise RuntimeError(f"Audio decode failed: {exc}") from exc
 
         for frame in frames:
-            # Normalize both planar and packed codec output to interleaved s16.
-            normalized = frame.reformat(
-                format="s16",
-                layout="mono" if self.channels == 1 else "stereo",
-                rate=self.sample_rate,
-            )
-            samples = normalized.to_ndarray()
-            if normalized.format.is_planar:
-                # Planar: one row per channel.
-                samples = samples.T
-            else:
-                # Packed: PyAV returns a single row with interleaved samples.
-                samples = samples.reshape(-1, self.channels)
-            samples = np.ascontiguousarray(samples)
-            self.frames_decoded += 1
-            self.samples_played += int(samples.shape[0])
-            if self._output is not None:
-                self._output.write(samples)
+            normalized_frames = self._resampler.resample(frame)
+
+            for normalized in normalized_frames:
+                samples = normalized.to_ndarray()
+
+                if normalized.format.is_planar:
+                    samples = samples.T
+                else:
+                    samples = samples.reshape(-1, self.channels)
+
+                samples = np.ascontiguousarray(samples)
+
+                self.frames_decoded += 1
+                self.samples_played += int(samples.shape[0])
+
+                if self._output is not None:
+                    self._output.write(samples)
 
     def close(self) -> None:
         if self._output is not None:
