@@ -23,7 +23,7 @@ from typing import Any
 from rtp_live_streaming.common.payload_types import Codec
 
 VIDEO_CLOCK_RATE = 90_000
-ANNEX_B_START_CODE = b"\\x00\\x00\\x00\\x01"
+ANNEX_B_START_CODE = b"\x00\x00\x00\x01"
 
 
 class VideoDecoderError(RuntimeError):
