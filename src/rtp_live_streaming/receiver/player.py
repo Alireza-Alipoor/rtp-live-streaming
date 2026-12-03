@@ -1,13 +1,12 @@
 """Receive, depacketize, decode, and optionally display an RTP video stream.
 
-The player composes the project's UDP :class:`RTPReceiver`, H.264
-:class:`H264Depacketizer`, and :class:`VideoDecoder`. Decoded frames are sent
+The player composes the project's UDP :class:`RTPReceiver`, H.264/VP8
+depacketizers, and :class:`VideoDecoder`. Decoded frames are sent
 to an optional ``on_frame`` callback. A simple OpenCV window can be enabled
 with ``display=True``; OpenCV remains an optional dependency.
 
-At present, the receiver-side video decoding pipeline supports H.264 only.
-The project has a VP8 payload type, but a VP8 depacketizer/decoder is not part
-of the current implementation.
+Both H.264 and VP8 are supported. A change in RTP payload type selects the
+matching depacketizer and decoder for the same SSRC.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ from rtp_live_streaming.receiver.depacketization.h264 import (
     H264DepacketizationError,
     H264Depacketizer,
 )
+from rtp_live_streaming.receiver.depacketization.vp8 import VP8Depacketizer
 from rtp_live_streaming.receiver.rtp_receiver import (
     RTPReceiver,
     RTPReceiverError,
@@ -57,10 +57,11 @@ class VideoPlayerStats:
 
 
 @dataclass(slots=True)
-class _H264Source:
-    """Depacketizer and decoder state for one RTP synchronization source."""
+class _VideoSource:
+    """Codec-specific depacketizer and decoder state for one RTP source."""
 
-    depacketizer: H264Depacketizer
+    codec: Codec
+    depacketizer: H264Depacketizer | VP8Depacketizer
     decoder: VideoDecoder
 
 
@@ -88,7 +89,7 @@ class VideoPlayer:
     contexts. Use :meth:`close` or a context manager to release them.
 
     Notes:
-        - The current decoding path supports H.264 only.
+        - H.264 and VP8 payload types are mapped to separate codec pipelines.
         - ``on_frame`` runs on the receiver thread and should return quickly.
         - RTP timestamps are passed unchanged to ``VideoDecoder`` (90 kHz).
     """
@@ -130,7 +131,8 @@ class VideoPlayer:
         self._closed = False
         self._run_stop_event = threading.Event()
         self._lock = threading.RLock()
-        self._sources: dict[int, _H264Source] = {}
+        self._sources: dict[int, _VideoSource] = {}
+        self._accepted_codecs = {Codec.H264, Codec.VP8}
 
         self._packets_received = 0
         self._access_units_completed = 0
@@ -215,25 +217,54 @@ class VideoPlayer:
         finally:
             self.close()
 
-    def _get_source(self, packet: RTPPacket) -> _H264Source:
-        codec = self._receiver.codec_for_payload_type(packet.payload_type)
-        if codec is not Codec.H264:
-            raise UnsupportedVideoCodecError(
-                f"Received {codec.value} payload type {packet.payload_type}; "
-                "the current VideoPlayer supports H.264 only"
-            )
+    def allow_codec(self, codec: Codec | str) -> None:
+        """Allow a negotiated codec on this live RTP stream.
 
-        source = self._sources.get(packet.ssrc)
-        if source is None:
-            try:
-                source = _H264Source(
-                    depacketizer=H264Depacketizer(),
-                    decoder=VideoDecoder(options=self._decoder_options),
+        Both codecs are understood by the player; the control channel calls
+        this before the sender changes its RTP payload type.
+        """
+        normalized = codec if isinstance(codec, Codec) else Codec(codec.lower())
+        if normalized not in (Codec.H264, Codec.VP8):
+            raise ValueError(f"Unsupported video codec: {normalized.value}")
+        with self._lock:
+            self._accepted_codecs.add(normalized)
+
+    def _get_source(self, packet: RTPPacket) -> _VideoSource:
+        codec = self._receiver.codec_for_payload_type(packet.payload_type)
+        if codec not in (Codec.H264, Codec.VP8):
+            raise UnsupportedVideoCodecError(
+                "Payload type "
+                f"{packet.payload_type} maps to non-video codec {codec.value}"
+            )
+        with self._lock:
+            if codec not in self._accepted_codecs:
+                raise UnsupportedVideoCodecError(
+                    f"Video codec {codec.value} has not been negotiated"
                 )
-            except VideoDecoderError:
-                raise
+            source = self._sources.get(packet.ssrc)
+            if source is not None and source.codec is codec:
+                return source
+            if source is not None:
+                # A codec transition starts a new depacketization/decoder epoch.
+                # Old packets are ordered before new packets by the RTP jitter
+                # buffer, so reaching this branch marks the media boundary.
+                try:
+                    for frame in source.decoder.flush():
+                        self._frames_decoded += 1
+                        self._deliver_frame(frame)
+                finally:
+                    source.decoder.close()
+                    source.depacketizer.reset()
+            depacketizer = (
+                H264Depacketizer() if codec is Codec.H264 else VP8Depacketizer()
+            )
+            source = _VideoSource(
+                codec=codec,
+                depacketizer=depacketizer,
+                decoder=VideoDecoder(codec, options=self._decoder_options),
+            )
             self._sources[packet.ssrc] = source
-        return source
+            return source
 
     def _handle_packet(self, packet: RTPPacket) -> None:
         """Depacketize and decode one packet released by the jitter buffer."""
@@ -242,19 +273,22 @@ class VideoPlayer:
 
         try:
             source = self._get_source(packet)
-            access_unit = source.depacketizer.push(
-                packet.payload,
-                marker=packet.marker,
+            encoded_unit = source.depacketizer.push(
+                packet.payload, marker=packet.marker
             )
-            if access_unit is None:
+            if encoded_unit is None:
                 return
 
             with self._lock:
                 self._access_units_completed += 1
-            frames = source.decoder.decode_access_unit(
-                access_unit,
-                timestamp=packet.timestamp,
-            )
+            if source.codec is Codec.H264:
+                frames = source.decoder.decode_access_unit(
+                    encoded_unit, timestamp=packet.timestamp
+                )
+            else:
+                frames = source.decoder.decode_frame(
+                    encoded_unit, timestamp=packet.timestamp
+                )
         except (
             H264DepacketizationError,
             VideoDecoderError,

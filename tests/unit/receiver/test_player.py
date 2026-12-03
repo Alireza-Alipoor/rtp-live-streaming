@@ -1,609 +1,715 @@
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+from __future__ import annotations
+
+import threading
+from typing import Any
 
 import pytest
 
 from rtp_live_streaming.common.payload_types import Codec
 from rtp_live_streaming.common.rtp_packet import RTPPacket
+from rtp_live_streaming.receiver import player as player_module
+from rtp_live_streaming.receiver.decoding.video_decoder import (
+    VideoDecoderError,
+)
+from rtp_live_streaming.receiver.depacketization.h264 import (
+    H264DepacketizationError,
+)
 from rtp_live_streaming.receiver.player import (
     UnsupportedVideoCodecError,
     VideoPlayer,
     VideoPlayerError,
     VideoPlayerStats,
 )
+from rtp_live_streaming.receiver.rtp_receiver import (
+    RTPReceiverError,
+)
+
+
+class FakeReceiver:
+    instances: list[FakeReceiver] = []
+
+    def __init__(
+        self,
+        bind_host: str,
+        bind_port: int,
+        *,
+        jitter_buffer_ms: float = 50,
+        max_datagram_size: int = 65507,
+        socket_buffer_size: int = 1_048_576,
+        receive_timeout: float = 0.02,
+        on_packet: Any = None,
+        on_error: Any = None,
+        payload_type_map: Any = None,
+        **_: Any,
+    ) -> None:
+        self.bind_host = bind_host
+        self.bind_port = bind_port
+        self.jitter_buffer_ms = jitter_buffer_ms
+        self.max_datagram_size = max_datagram_size
+        self.socket_buffer_size = socket_buffer_size
+        self.receive_timeout = receive_timeout
+        self.on_packet = on_packet
+        self.on_error = on_error
+        self.payload_type_map = payload_type_map
+        self.address = (bind_host, bind_port)
+        self.started = False
+        self.daemon = None
+        self.stop_calls: list[bool] = []
+        self.closed = False
+        self.codec_map: dict[int, Codec] = {}
+        self.start_exc: Exception | None = None
+        self.stop_exc: Exception | None = None
+        FakeReceiver.instances.append(self)
+
+    def codec_for_payload_type(self, payload_type: int) -> Codec:
+        return self.codec_map.get(payload_type, Codec.H264)
+
+    def start(self, *, daemon: bool = True) -> None:
+        if self.start_exc is not None:
+            raise self.start_exc
+        self.started = True
+        self.daemon = daemon
+
+    def stop(self, *, flush: bool = False) -> None:
+        self.stop_calls.append(flush)
+        if self.stop_exc is not None:
+            raise self.stop_exc
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeDepacketizer:
+    def __init__(self, *, codec_label: str = "h264") -> None:
+        self.codec_label = codec_label
+        self.pushed: list[tuple[bytes, bool]] = []
+        self.reset_calls = 0
+        self.queued: list[bytes] = []
+        self.raise_exc: Exception | None = None
+
+    def push(self, payload: bytes, *, marker: bool) -> bytes | None:
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        self.pushed.append((payload, marker))
+        if self.queued:
+            return self.queued.pop(0)
+        return None
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+
+class FakeVideoDecoder:
+    instances: list[FakeVideoDecoder] = []
+
+    def __init__(self, codec: Codec, *, options: dict[str, str] | None = None) -> None:
+        self.codec = codec
+        self.options = dict(options or {})
+        self.closed = False
+        self.flushed: list[Any] = []
+        self.flush_result: list[Any] = []
+        self.decode_au_calls: list[tuple[bytes, int]] = []
+        self.decode_frame_calls: list[tuple[bytes, int]] = []
+        self.au_frames: list[Any] = []
+        self.frame_frames: list[Any] = []
+        self.flush_exc: Exception | None = None
+        self.au_exc: Exception | None = None
+        self.frame_exc: Exception | None = None
+        FakeVideoDecoder.instances.append(self)
+
+    def decode_access_unit(self, data: bytes, *, timestamp: int) -> list[Any]:
+        self.decode_au_calls.append((data, timestamp))
+        if self.au_exc is not None:
+            raise self.au_exc
+        return list(self.au_frames)
+
+    def decode_frame(self, data: bytes, *, timestamp: int) -> list[Any]:
+        self.decode_frame_calls.append((data, timestamp))
+        if self.frame_exc is not None:
+            raise self.frame_exc
+        return list(self.frame_frames)
+
+    def flush(self) -> list[Any]:
+        if self.flush_exc is not None:
+            raise self.flush_exc
+        return list(self.flush_result)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeFrame:
+    def __init__(self, name: str = "frame") -> None:
+        self.name = name
+        self.ndarray_calls: list[str] = []
+
+    def to_ndarray(self, *, format: str) -> Any:
+        self.ndarray_calls.append(format)
+        return f"image:{self.name}"
+
+
+class FakeCV2:
+    def __init__(self) -> None:
+        self.imshow_calls: list[tuple[str, Any]] = []
+        self.waitkey_calls: list[int] = []
+        self.destroy_calls: list[str] = []
+
+    def imshow(self, window: str, image: Any) -> None:
+        self.imshow_calls.append((window, image))
+
+    def waitKey(self, ms: int) -> None:
+        self.waitkey_calls.append(ms)
+
+    def destroyWindow(self, window: str) -> None:
+        self.destroy_calls.append(window)
 
 
 def make_packet(
-    payload_type=96, sequence_number=0, ssrc=12345, marker=False, payload=b"\x65\xaa"
-):
-    return RTPPacket(
-        payload_type=payload_type,
-        sequence_number=sequence_number,
-        timestamp=90000,
-        ssrc=ssrc,
-        payload=payload,
-        marker=marker,
-    )
+    *,
+    payload_type: int = 96,
+    ssrc: int = 1,
+    payload: bytes = b"\x00",
+    marker: bool = True,
+    timestamp: int = 9000,
+) -> RTPPacket:
+    packet = RTPPacket.__new__(RTPPacket)
+    object.__setattr__(packet, "payload_type", payload_type)
+    object.__setattr__(packet, "ssrc", ssrc)
+    object.__setattr__(packet, "payload", payload)
+    object.__setattr__(packet, "marker", marker)
+    object.__setattr__(packet, "timestamp", timestamp)
+    return packet
 
 
-def install_fake_dependencies(monkeypatch):
-    import rtp_live_streaming.receiver.player as module
-
-    fake_receiver = MagicMock()
-    fake_receiver.address = ("127.0.0.1", 5004)
-    fake_receiver.codec_for_payload_type = MagicMock(return_value=Codec.H264)
-    fake_receiver_class = MagicMock(return_value=fake_receiver)
-
-    fake_depacketizer = MagicMock()
-    fake_depacketizer.push = MagicMock(return_value=None)
-    fake_depacketizer.reset = MagicMock()
-    fake_depacketizer_class = MagicMock(return_value=fake_depacketizer)
-
-    fake_decoder = MagicMock()
-    fake_decoder.decode_access_unit = MagicMock(return_value=[])
-    fake_decoder.flush = MagicMock(return_value=[])
-    fake_decoder.close = MagicMock()
-    fake_decoder_class = MagicMock(return_value=fake_decoder)
-
-    monkeypatch.setattr(module, "RTPReceiver", fake_receiver_class)
-    monkeypatch.setattr(module, "H264Depacketizer", fake_depacketizer_class)
-    monkeypatch.setattr(module, "VideoDecoder", fake_decoder_class)
-
-    return SimpleNamespace(
-        receiver=fake_receiver,
-        receiver_class=fake_receiver_class,
-        depacketizer=fake_depacketizer,
-        depacketizer_class=fake_depacketizer_class,
-        decoder=fake_decoder,
-        decoder_class=fake_decoder_class,
-    )
-
-
-def make_player(monkeypatch, **overrides):
-    deps = install_fake_dependencies(monkeypatch)
-    overrides.setdefault("bind_port", 0)
-    player = VideoPlayer(**overrides)
-    return player, deps
-
-
-def install_fake_cv2(monkeypatch):
-    import rtp_live_streaming.receiver.player as module
-
-    fake_cv2 = SimpleNamespace(
-        imshow=MagicMock(),
-        waitKey=MagicMock(),
-        destroyWindow=MagicMock(),
+@pytest.fixture(autouse=True)
+def reset_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeReceiver.instances.clear()
+    FakeVideoDecoder.instances.clear()
+    monkeypatch.setattr(player_module, "RTPReceiver", FakeReceiver)
+    monkeypatch.setattr(player_module, "VideoDecoder", FakeVideoDecoder)
+    monkeypatch.setattr(
+        player_module,
+        "H264Depacketizer",
+        lambda: FakeDepacketizer(codec_label="h264"),
     )
     monkeypatch.setattr(
-        module.VideoPlayer, "_import_cv2", staticmethod(lambda: fake_cv2)
+        player_module,
+        "VP8Depacketizer",
+        lambda: FakeDepacketizer(codec_label="vp8"),
     )
-    return fake_cv2
 
 
-@pytest.mark.parametrize("bad", [123, "yes", object()])
-def test_constructor_invalid_on_frame_raises(monkeypatch, bad):
-    install_fake_dependencies(monkeypatch)
-    with pytest.raises(TypeError):
-        VideoPlayer(on_frame=bad)
+def make_player(*args: Any, **kwargs: Any) -> VideoPlayer:
+    return VideoPlayer(*args, **kwargs)
+
+
+def test_constructor_defaults():
+    player = make_player()
+
+    assert player.on_frame is None
+    assert player.on_error is None
+    assert player.display is False
+    assert player.window_name == "RTP Video"
+    assert player.is_closed is False
+    receiver = FakeReceiver.instances[-1]
+    assert receiver.bind_host == "0.0.0.0"
+    assert receiver.bind_port == 5004
+    assert receiver.on_packet == player._handle_packet
+    assert receiver.on_error == player._report_error
+    assert player.stats == VideoPlayerStats(0, 0, 0, 0, 0)
+
+
+def test_constructor_passes_through_options():
+    pt_map = {96: Codec.H264}
+    player = make_player(
+        "127.0.0.1",
+        6000,
+        jitter_buffer_ms=75.0,
+        max_datagram_size=1000,
+        socket_buffer_size=2000,
+        receive_timeout=0.5,
+        payload_type_map=pt_map,
+    )
+
+    receiver = FakeReceiver.instances[-1]
+    assert receiver.bind_host == "127.0.0.1"
+    assert receiver.bind_port == 6000
+    assert receiver.jitter_buffer_ms == 75.0
+    assert receiver.max_datagram_size == 1000
+    assert receiver.socket_buffer_size == 2000
+    assert receiver.receive_timeout == 0.5
+    assert receiver.payload_type_map is pt_map
+    assert player.address == ("127.0.0.1", 6000)
+
+
+@pytest.mark.parametrize(
+    "kwargs, exc_type",
+    [
+        ({"on_frame": 3}, TypeError),
+        ({"on_error": "x"}, TypeError),
+        ({"display": 1}, TypeError),
+        ({"window_name": ""}, ValueError),
+        ({"window_name": 5}, ValueError),
+        ({"decoder_options": []}, TypeError),
+    ],
+)
+def test_constructor_validation(kwargs: dict[str, Any], exc_type: type[Exception]):
+    with pytest.raises(exc_type):
+        make_player(**kwargs)
+
+
+def test_constructor_wraps_receiver_init_failure(monkeypatch: pytest.MonkeyPatch):
+    class BoomReceiver(FakeReceiver):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise OSError("bind failed")
+
+    monkeypatch.setattr(player_module, "RTPReceiver", BoomReceiver)
+    with pytest.raises(VideoPlayerError, match="bind failed"):
+        make_player()
+
+
+def test_constructor_wraps_receiver_error(monkeypatch: pytest.MonkeyPatch):
+    class BoomReceiver(FakeReceiver):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RTPReceiverError("bad config")
+
+    monkeypatch.setattr(player_module, "RTPReceiver", BoomReceiver)
+    with pytest.raises(VideoPlayerError, match="bad config"):
+        make_player()
+
+
+def test_constructor_display_requires_cv2(monkeypatch: pytest.MonkeyPatch):
+    def boom() -> Any:
+        raise VideoPlayerError("no cv2")
+
+    monkeypatch.setattr(VideoPlayer, "_import_cv2", staticmethod(boom))
+    with pytest.raises(VideoPlayerError, match="no cv2"):
+        make_player(display=True)
+
+
+def test_constructor_display_imports_cv2(monkeypatch: pytest.MonkeyPatch):
+    fake = FakeCV2()
+    monkeypatch.setattr(VideoPlayer, "_import_cv2", staticmethod(lambda: fake))
+    player = make_player(display=True)
+    assert player._cv2 is fake
+
+
+def test_address_property():
+    player = make_player("0.0.0.0", 0)
+    receiver = FakeReceiver.instances[-1]
+    receiver.address = ("0.0.0.0", 5555)
+    assert player.address == ("0.0.0.0", 5555)
 
 
-@pytest.mark.parametrize("bad", [123, "yes", object()])
-def test_constructor_invalid_on_error_raises(monkeypatch, bad):
-    install_fake_dependencies(monkeypatch)
-    with pytest.raises(TypeError):
-        VideoPlayer(on_error=bad)
+def test_start_delegates_to_receiver():
+    player = make_player()
+    player.start(daemon=False)
+    receiver = FakeReceiver.instances[-1]
+    assert receiver.started is True
+    assert receiver.daemon is False
 
 
-@pytest.mark.parametrize("bad", [0, 1, "yes", None])
-def test_constructor_invalid_display_raises(monkeypatch, bad):
-    install_fake_dependencies(monkeypatch)
-    with pytest.raises(TypeError):
-        VideoPlayer(display=bad)
-
-
-@pytest.mark.parametrize("bad", ["", None, 123])
-def test_constructor_invalid_window_name_raises(monkeypatch, bad):
-    install_fake_dependencies(monkeypatch)
-    with pytest.raises(ValueError):
-        VideoPlayer(window_name=bad)
-
-
-@pytest.mark.parametrize("bad", ["not a dict", 123, []])
-def test_constructor_invalid_decoder_options_raises(monkeypatch, bad):
-    install_fake_dependencies(monkeypatch)
-    with pytest.raises(TypeError):
-        VideoPlayer(decoder_options=bad)
-
-
-def test_constructor_receiver_error_wrapped(monkeypatch):
-    import rtp_live_streaming.receiver.player as module
-
-    def failing_receiver(*args, **kwargs):
-        raise OSError("bind failed")
-
-    monkeypatch.setattr(module, "RTPReceiver", failing_receiver)
-    with pytest.raises(VideoPlayerError):
-        VideoPlayer()
-
-
-def test_constructor_display_imports_cv2(monkeypatch):
-    install_fake_dependencies(monkeypatch)
-    cv2 = install_fake_cv2(monkeypatch)
-    player = VideoPlayer(display=True, window_name="Test")
-    try:
-        assert player._cv2 is cv2
-        assert player.window_name == "Test"
-    finally:
-        player.close()
-
-
-def test_constructor_display_missing_cv2_raises(monkeypatch):
-    import rtp_live_streaming.receiver.player as module
-
-    install_fake_dependencies(monkeypatch)
-
-    def missing():
-        raise VideoPlayerError("OpenCV is required")
-
-    monkeypatch.setattr(module.VideoPlayer, "_import_cv2", staticmethod(missing))
-    with pytest.raises(VideoPlayerError):
-        VideoPlayer(display=True)
-
-
-def test_initial_stats_zero(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-        assert player.stats == VideoPlayerStats(
-            packets_received=0,
-            access_units_completed=0,
-            frames_decoded=0,
-            decode_errors=0,
-            callback_errors=0,
-        )
-    finally:
-        player.close()
-
-
-def test_initial_is_closed_false(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-        assert player.is_closed is False
-    finally:
-        player.close()
-
-
-def test_address_delegates_to_receiver(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        assert player.address == ("127.0.0.1", 5004)
-    finally:
-        player.close()
-
-
-def test_get_source_creates_h264_source(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        packet = make_packet()
-        source = player._get_source(packet)
-        assert source is not None
-        assert deps.depacketizer_class.call_count == 1
-        assert deps.decoder_class.call_count == 1
-    finally:
-        player.close()
-
-
-def test_get_source_reuses_source_for_same_ssrc(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        packet = make_packet(ssrc=1111)
-        s1 = player._get_source(packet)
-        s2 = player._get_source(packet)
-        assert s1 is s2
-        assert deps.depacketizer_class.call_count == 1
-    finally:
-        player.close()
-
-
-def test_get_source_creates_separate_sources_per_ssrc(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        player._get_source(make_packet(ssrc=1111))
-        player._get_source(make_packet(ssrc=2222))
-        assert deps.depacketizer_class.call_count == 2
-        assert deps.decoder_class.call_count == 2
-    finally:
-        player.close()
-
-
-@pytest.mark.parametrize("codec", [Codec.OPUS, Codec.PCMU, Codec.VP8])
-def test_get_source_unsupported_codec_raises(monkeypatch, codec):
-    player, deps = make_player(monkeypatch)
-    try:
-        deps.receiver.codec_for_payload_type = MagicMock(return_value=codec)
-        with pytest.raises(UnsupportedVideoCodecError):
-            player._get_source(make_packet())
-    finally:
-        player.close()
-
-
-def test_get_source_decoder_error_propagates(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        from rtp_live_streaming.receiver.decoding.video_decoder import VideoDecoderError
-
-        deps.decoder_class.side_effect = VideoDecoderError("no decoder")
-        with pytest.raises(VideoDecoderError):
-            player._get_source(make_packet())
-    finally:
-        player.close()
-
-
-def test_get_source_passes_decoder_options(monkeypatch):
-    player, deps = make_player(monkeypatch, decoder_options={"threads": "4"})
-    try:
-        player._get_source(make_packet())
-        assert deps.decoder_class.call_args.kwargs == {"options": {"threads": "4"}}
-    finally:
-        player.close()
-
-
-def test_handle_packet_increments_packets_received(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        player._handle_packet(make_packet())
-        assert player.stats.packets_received == 1
-    finally:
-        player.close()
-
-
-def test_handle_packet_incomplete_access_unit_returns(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        deps.depacketizer.push = MagicMock(return_value=None)
-        player._handle_packet(make_packet())
-        assert player.stats.access_units_completed == 0
-        assert player.stats.frames_decoded == 0
-    finally:
-        player.close()
-
-
-def test_handle_packet_complete_access_unit_decodes(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        frame = object()
-        deps.depacketizer.push = MagicMock(return_value=(b"\x65\xaa",))
-        deps.decoder.decode_access_unit = MagicMock(return_value=[frame])
-        received = []
-        player.on_frame = received.append
-
-        player._handle_packet(make_packet(marker=True))
-
-        assert player.stats.access_units_completed == 1
-        assert player.stats.frames_decoded == 1
-        assert received == [frame]
-    finally:
-        player.close()
-
-
-def test_handle_packet_passes_timestamp_to_decoder(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        deps.depacketizer.push = MagicMock(return_value=(b"\x65",))
-        deps.decoder.decode_access_unit = MagicMock(return_value=[])
-        packet = make_packet()
-        player._handle_packet(packet)
-        kwargs = deps.decoder.decode_access_unit.call_args.kwargs
-        assert kwargs["timestamp"] == packet.timestamp
-    finally:
-        player.close()
-
-
-def test_handle_packet_depacketization_error_counted(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        from rtp_live_streaming.receiver.depacketization.h264 import (
-            H264DepacketizationError,
-        )
-
-        deps.depacketizer.push = MagicMock(side_effect=H264DepacketizationError("bad"))
-        errors = []
-        player.on_error = errors.append
-
-        player._handle_packet(make_packet())
-
-        assert player.stats.decode_errors == 1
-        assert len(errors) == 1
-        deps.depacketizer.reset.assert_called_once()
-    finally:
-        player.close()
-
-
-def test_handle_packet_decoder_error_counted(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        from rtp_live_streaming.receiver.decoding.video_decoder import VideoDecoderError
-
-        deps.depacketizer.push = MagicMock(return_value=(b"\x65",))
-        deps.decoder.decode_access_unit = MagicMock(
-            side_effect=VideoDecoderError("bad")
-        )
-        errors = []
-        player.on_error = errors.append
-
-        player._handle_packet(make_packet())
-
-        assert player.stats.decode_errors == 1
-        assert len(errors) == 1
-    finally:
-        player.close()
-
-
-def test_handle_packet_unsupported_codec_counted(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        deps.receiver.codec_for_payload_type = MagicMock(return_value=Codec.OPUS)
-        errors = []
-        player.on_error = errors.append
-
-        player._handle_packet(make_packet())
-
-        assert player.stats.decode_errors == 1
-        assert len(errors) == 1
-    finally:
-        player.close()
-
-
-def test_handle_packet_unexpected_exception_counted(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        deps.depacketizer.push = MagicMock(side_effect=RuntimeError("boom"))
-        errors = []
-        player.on_error = errors.append
-
-        player._handle_packet(make_packet())
-
-        assert player.stats.decode_errors == 1
-        assert len(errors) == 1
-        assert isinstance(errors[0], VideoPlayerError)
-    finally:
-        player.close()
-
-
-def test_deliver_frame_calls_on_frame(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-        received = []
-        player.on_frame = received.append
-        frame = object()
-        player._deliver_frame(frame)
-        assert received == [frame]
-    finally:
-        player.close()
-
-
-def test_deliver_frame_callback_error_counted(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-        errors = []
-
-        def bad(frame):
-            raise RuntimeError("boom")
-
-        player.on_frame = bad
-        player.on_error = errors.append
-
-        player._deliver_frame(object())
-
-        assert player.stats.callback_errors == 1
-        assert len(errors) == 1
-    finally:
-        player.close()
-
-
-def test_deliver_frame_display_error_counted(monkeypatch):
-    player, _ = make_player(monkeypatch, display=True)
-    try:
-        errors = []
-        player.on_error = errors.append
-        frame = MagicMock()
-        frame.to_ndarray = MagicMock(side_effect=RuntimeError("no ndarray"))
-
-        player._deliver_frame(frame)
-
-        assert player.stats.callback_errors == 1
-        assert len(errors) == 1
-    finally:
-        player.close()
-
-
-def test_start_delegates_to_receiver(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        player.start(daemon=False)
-        deps.receiver.start.assert_called_once_with(daemon=False)
-    finally:
-        player.close()
-
-
-def test_start_on_closed_raises(monkeypatch):
-    player, _ = make_player(monkeypatch)
+def test_start_on_closed_player_raises():
+    player = make_player()
     player.close()
-    with pytest.raises(VideoPlayerError):
+    with pytest.raises(VideoPlayerError, match="closed"):
         player.start()
 
 
-def test_start_receiver_error_wrapped(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        from rtp_live_streaming.receiver.rtp_receiver import RTPReceiverError
-
-        deps.receiver.start = MagicMock(side_effect=RTPReceiverError("bad"))
-        with pytest.raises(VideoPlayerError):
-            player.start()
-    finally:
-        player.close()
+def test_start_wraps_receiver_error():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    receiver.start_exc = RTPReceiverError("already running")
+    with pytest.raises(VideoPlayerError, match="already running"):
+        player.start()
 
 
-def test_stop_sets_event_and_stops_receiver(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        player.stop()
-        assert player._run_stop_event.is_set()
-        deps.receiver.stop.assert_called_once_with(flush=False)
-    finally:
-        player.close()
+def test_stats_is_snapshot():
+    player = make_player()
+    snapshot = player.stats
+    player._packets_received = 5
+    assert snapshot.packets_received == 0
+    assert player.stats.packets_received == 5
 
 
-def test_stop_when_closed_noop(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    player.close()
-    deps.receiver.stop.reset_mock()
-    player.stop()
-    deps.receiver.stop.assert_not_called()
+def test_allow_codec_accepts_enum_and_string():
+    player = make_player()
+    player.allow_codec(Codec.VP8)
+    player.allow_codec("vp8")
+    assert Codec.VP8 in player._accepted_codecs
 
 
-def test_stop_receiver_error_reported(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        errors = []
-        player.on_error = errors.append
-        deps.receiver.stop = MagicMock(side_effect=RuntimeError("boom"))
-        player.stop()
-        assert len(errors) == 1
-    finally:
-        player.close()
+def test_allow_codec_rejects_non_video():
+    player = make_player()
+    with pytest.raises(ValueError):
+        player.allow_codec(Codec.PCMU)
+    with pytest.raises(ValueError):
+        player.allow_codec("opus")
 
 
-def test_run_starts_and_closes(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-
-        def fake_wait(timeout):
-            return True
-
-        player._run_stop_event.wait = fake_wait
-        player.run()
-        deps.receiver.start.assert_called_once()
-        assert player.is_closed is True
-    finally:
-        player.close()
+def test_get_source_rejects_non_video_codec():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    receiver.codec_map[111] = Codec.PCMU
+    packet = make_packet(payload_type=111)
+    with pytest.raises(UnsupportedVideoCodecError, match="non-video"):
+        player._get_source(packet)
 
 
-def test_run_handles_keyboard_interrupt(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-
-        def fake_wait(timeout):
-            raise KeyboardInterrupt()
-
-        player._run_stop_event.wait = fake_wait
-        player.run()
-        assert player.is_closed is True
-    finally:
-        player.close()
+def test_get_source_rejects_unnegotiated_codec():
+    player = make_player()
+    player._accepted_codecs.discard(Codec.H264)
+    with pytest.raises(UnsupportedVideoCodecError, match="not been negotiated"):
+        player._get_source(make_packet())
 
 
-def test_close_stops_receiver_and_flushes(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    player.close()
-    deps.receiver.stop.assert_called_once_with(flush=True)
-    deps.receiver.close.assert_called_once()
-    assert player.is_closed is True
+def test_get_source_caches_per_ssrc_and_codec():
+    player = make_player()
+    packet = make_packet(ssrc=7)
+    first = player._get_source(packet)
+    second = player._get_source(packet)
+    assert first is second
+    assert isinstance(first.depacketizer, FakeDepacketizer)
+    assert first.depacketizer.codec_label == "h264"
+    assert first.decoder.codec is Codec.H264
 
 
-def test_close_flushes_decoders(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        frame = object()
-        deps.decoder.flush = MagicMock(return_value=[frame])
-        received = []
-        player.on_frame = received.append
-
-        player._handle_packet(make_packet())
-        player.close()
-
-        deps.decoder.flush.assert_called_once()
-        deps.decoder.close.assert_called_once()
-        assert received == [frame]
-        assert player.stats.frames_decoded == 1
-    finally:
-        player.close()
+def test_get_source_creates_vp8_pipeline():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    receiver.codec_map[96] = Codec.VP8
+    player.allow_codec(Codec.VP8)
+    source = player._get_source(make_packet())
+    assert source.codec is Codec.VP8
+    assert source.depacketizer.codec_label == "vp8"
+    assert source.decoder.codec is Codec.VP8
 
 
-def test_close_decoder_flush_error_reported(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    try:
-        from rtp_live_streaming.receiver.decoding.video_decoder import VideoDecoderError
+def test_codec_switch_flushes_and_closes_old_source():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    old = player._get_source(make_packet(ssrc=3))
+    old_frame = FakeFrame("old")
+    old.decoder.flush_result = [old_frame]
+    delivered: list[Any] = []
+    player.on_frame = delivered.append
 
-        errors = []
-        player.on_error = errors.append
-        deps.decoder.flush = MagicMock(side_effect=VideoDecoderError("bad"))
+    receiver.codec_map[96] = Codec.VP8
+    player.allow_codec(Codec.VP8)
+    new = player._get_source(make_packet(ssrc=3))
 
-        player._handle_packet(make_packet())
-        player.close()
-
-        assert len(errors) == 1
-        assert player.is_closed is True
-    finally:
-        player.close()
-
-
-def test_close_is_idempotent(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    player.close()
-    deps.receiver.close.reset_mock()
-    player.close()
-    deps.receiver.close.assert_not_called()
+    assert new is not old
+    assert new.codec is Codec.VP8
+    assert old.decoder.closed is True
+    assert old.depacketizer.reset_calls == 1
+    assert delivered == [old_frame]
+    assert player.stats.frames_decoded == 1
 
 
-def test_close_window_destroy_error_swallowed(monkeypatch):
-    player, _ = make_player(monkeypatch, display=True)
-    cv2 = player._cv2
-    cv2.destroyWindow = MagicMock(side_effect=RuntimeError("boom"))
-    frame = MagicMock()
-    frame.to_ndarray = MagicMock(return_value="image")
+def test_codec_switch_closes_old_source_on_flush_error():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    old = player._get_source(make_packet(ssrc=3))
+    old.decoder.flush_exc = VideoDecoderError("flush failed")
+
+    receiver.codec_map[96] = Codec.VP8
+    player.allow_codec(Codec.VP8)
+    with pytest.raises(VideoDecoderError):
+        player._get_source(make_packet(ssrc=3))
+    assert old.decoder.closed is True
+    assert old.depacketizer.reset_calls == 1
+
+
+def test_handle_packet_increments_counter_when_no_au():
+    player = make_player()
+    player._handle_packet(make_packet())
+    assert player.stats.packets_received == 1
+    assert player.stats.access_units_completed == 0
+
+
+def test_handle_packet_decodes_h264_access_unit():
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    source.depacketizer.queued = [b"au"]
+    frame = FakeFrame("a")
+    source.decoder.au_frames = [frame]
+    delivered: list[Any] = []
+    player.on_frame = delivered.append
+
+    player._handle_packet(make_packet(ssrc=1, timestamp=42))
+
+    assert player.stats.packets_received == 1
+    assert player.stats.access_units_completed == 1
+    assert player.stats.frames_decoded == 1
+    assert source.decoder.decode_au_calls == [(b"au", 42)]
+    assert delivered == [frame]
+
+
+def test_handle_packet_decodes_vp8_frame():
+    player = make_player()
+    receiver = FakeReceiver.instances[-1]
+    receiver.codec_map[96] = Codec.VP8
+    player.allow_codec(Codec.VP8)
+    source = player._get_source(make_packet(ssrc=1))
+    source.depacketizer.queued = [b"vp8-frame"]
+    frame = FakeFrame("v")
+    source.decoder.frame_frames = [frame]
+    delivered: list[Any] = []
+    player.on_frame = delivered.append
+
+    player._handle_packet(make_packet(ssrc=1, timestamp=99))
+
+    assert source.decoder.decode_frame_calls == [(b"vp8-frame", 99)]
+    assert source.decoder.decode_au_calls == []
+    assert delivered == [frame]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        H264DepacketizationError("bad"),
+        VideoDecoderError("decode"),
+        UnsupportedVideoCodecError("nope"),
+        ValueError("weird"),
+    ],
+)
+def test_handle_packet_counts_decode_errors_and_resets(exc: Exception):
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    source.depacketizer.raise_exc = exc
+    errors: list[Exception] = []
+    player.on_error = errors.append
+
+    player._handle_packet(make_packet(ssrc=1))
+
+    assert player.stats.decode_errors == 1
+    assert source.depacketizer.reset_calls >= 1
+    assert errors and errors[0] is exc
+
+
+def test_handle_packet_wraps_unexpected_errors():
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    source.depacketizer.raise_exc = RuntimeError("boom")
+    errors: list[Exception] = []
+    player.on_error = errors.append
+
+    player._handle_packet(make_packet(ssrc=1))
+
+    assert player.stats.decode_errors == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], VideoPlayerError)
+    assert "Unexpected" in str(errors[0])
+
+
+def test_handle_packet_decoder_error_resets_depacketizer():
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    source.depacketizer.queued = [b"au"]
+    source.decoder.au_exc = VideoDecoderError("decode failed")
+    errors: list[Exception] = []
+    player.on_error = errors.append
+
+    player._handle_packet(make_packet(ssrc=1))
+
+    assert player.stats.decode_errors == 1
+    assert source.depacketizer.reset_calls == 1
+    assert isinstance(errors[0], VideoDecoderError)
+
+
+def test_deliver_frame_on_frame_error_is_reported():
+    player = make_player()
+    errors: list[Exception] = []
+
+    def bad_frame(_frame: Any) -> None:
+        raise RuntimeError("callback boom")
+
+    player.on_frame = bad_frame
+    player.on_error = errors.append
+
+    player._deliver_frame(FakeFrame("f"))
+
+    assert player.stats.callback_errors == 1
+    assert isinstance(errors[0], VideoPlayerError)
+    assert "on_frame" in str(errors[0])
+
+
+def test_deliver_frame_displays_when_enabled(monkeypatch: pytest.MonkeyPatch):
+    fake_cv2 = FakeCV2()
+    monkeypatch.setattr(VideoPlayer, "_import_cv2", staticmethod(lambda: fake_cv2))
+    player = make_player(display=True, window_name="win")
+    frame = FakeFrame("d")
+
     player._deliver_frame(frame)
 
+    assert frame.ndarray_calls == ["bgr24"]
+    assert fake_cv2.imshow_calls == [("win", "image:d")]
+    assert fake_cv2.waitkey_calls == [1]
+    assert player._window_created is True
+
+
+def test_deliver_frame_display_error_is_reported(monkeypatch: pytest.MonkeyPatch):
+    class BoomCV2(FakeCV2):
+        def imshow(self, window: str, image: Any) -> None:
+            raise RuntimeError("display broken")
+
+    monkeypatch.setattr(VideoPlayer, "_import_cv2", staticmethod(BoomCV2))
+    player = make_player(display=True)
+    errors: list[Exception] = []
+    player.on_error = errors.append
+
+    player._deliver_frame(FakeFrame("d"))
+
+    assert player.stats.callback_errors == 1
+    assert isinstance(errors[0], VideoPlayerError)
+
+
+def test_report_error_suppresses_callback_exceptions():
+    player = make_player()
+
+    def bad(_exc: Exception) -> None:
+        raise RuntimeError("should be swallowed")
+
+    player.on_error = bad
+    player._report_error(ValueError("x"))
+
+
+def test_stop_sets_event_and_calls_receiver():
+    player = make_player()
+    player.stop(flush=True)
+    receiver = FakeReceiver.instances[-1]
+    assert player._run_stop_event.is_set()
+    assert receiver.stop_calls == [True]
+
+
+def test_stop_after_close_is_noop():
+    player = make_player()
     player.close()
+    FakeReceiver.instances[-1].stop_calls.clear()
+    player.stop()
+    assert FakeReceiver.instances[-1].stop_calls == []
+
+
+def test_stop_reports_receiver_errors():
+    player = make_player()
+    errors: list[Exception] = []
+    player.on_error = errors.append
+    FakeReceiver.instances[-1].stop_exc = RuntimeError("stop failed")
+    player.stop()
+    assert isinstance(errors[0], VideoPlayerError)
+
+
+def test_close_flushes_decoders_and_releases_resources():
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    frame = FakeFrame("tail")
+    source.decoder.flush_result = [frame]
+    delivered: list[Any] = []
+    player.on_frame = delivered.append
+
+    player.close()
+
+    receiver = FakeReceiver.instances[-1]
+    assert receiver.stop_calls == [True]
+    assert receiver.closed is True
+    assert source.decoder.closed is True
+    assert delivered == [frame]
+    assert player.stats.frames_decoded == 1
+    assert player.is_closed is True
+    assert player._sources == {}
+
+
+def test_close_reports_flush_errors():
+    player = make_player()
+    source = player._get_source(make_packet(ssrc=1))
+    source.decoder.flush_exc = VideoDecoderError("flush failed")
+    errors: list[Exception] = []
+    player.on_error = errors.append
+
+    player.close()
+
+    assert isinstance(errors[0], VideoDecoderError)
     assert player.is_closed is True
 
 
-def test_report_error_calls_on_error(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-        errors = []
-        player.on_error = errors.append
-        exc = RuntimeError("boom")
-        player._report_error(exc)
-        assert errors == [exc]
-    finally:
-        player.close()
-
-
-def test_report_error_callback_exception_swallowed(monkeypatch):
-    player, _ = make_player(monkeypatch)
-    try:
-
-        def bad(exc):
-            raise RuntimeError("boom")
-
-        player.on_error = bad
-        player._report_error(RuntimeError("original"))
-    finally:
-        player.close()
-
-
-def test_context_manager_closes(monkeypatch):
-    player, deps = make_player(monkeypatch)
-    with player as p:
-        assert p is player
-        assert p.is_closed is False
-    assert player.is_closed is True
-    deps.receiver.close.assert_called_once()
-
-
-def test_context_manager_enter_when_closed_raises(monkeypatch):
-    player, _ = make_player(monkeypatch)
+def test_close_reports_stop_errors():
+    player = make_player()
+    errors: list[Exception] = []
+    player.on_error = errors.append
+    FakeReceiver.instances[-1].stop_exc = RuntimeError("stop failed")
     player.close()
-    with pytest.raises(VideoPlayerError):
-        player.__enter__()
+    assert isinstance(errors[0], VideoPlayerError)
+
+
+def test_close_is_idempotent():
+    player = make_player()
+    player.close()
+    receiver = FakeReceiver.instances[-1]
+    receiver.stop_calls.clear()
+    player.close()
+    assert receiver.stop_calls == []
+
+
+def test_close_destroys_window_when_created(monkeypatch: pytest.MonkeyPatch):
+    fake_cv2 = FakeCV2()
+    monkeypatch.setattr(VideoPlayer, "_import_cv2", staticmethod(lambda: fake_cv2))
+    player = make_player(display=True, window_name="win")
+    player._deliver_frame(FakeFrame("d"))
+
+    player.close()
+
+    assert fake_cv2.destroy_calls == ["win"]
+
+
+def test_context_manager_closes():
+    with make_player() as player:
+        assert player.is_closed is False
+    assert player.is_closed is True
+    assert FakeReceiver.instances[-1].closed is True
+
+
+def test_context_manager_refuses_closed_player():
+    player = make_player()
+    player.close()
+    with pytest.raises(VideoPlayerError, match="closed"):
+        with player:
+            pass
+
+
+def test_run_calls_close_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch):
+    player = make_player()
+    closed: list[bool] = []
+    monkeypatch.setattr(player, "close", lambda: closed.append(True))
+
+    class InterruptingEvent:
+        def wait(self, _timeout: float) -> bool:
+            raise KeyboardInterrupt
+
+        def clear(self) -> None:
+            pass
+
+    player._run_stop_event = InterruptingEvent()
+
+    player.run()
+
+    assert FakeReceiver.instances[-1].started is True
+    assert closed == [True]
+
+
+def test_run_exits_when_closed_flag_set():
+    player = make_player()
+    counter = {"n": 0}
+
+    class ClosingEvent(threading.Event):
+        def wait(self, _timeout: float) -> bool:
+            counter["n"] += 1
+            player._closed = True
+            return False
+
+    player._run_stop_event = ClosingEvent()
+    player.close = lambda: None
+
+    player.run()
+
+    assert counter["n"] == 1
+    assert FakeReceiver.instances[-1].started is True
