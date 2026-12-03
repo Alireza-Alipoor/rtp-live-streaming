@@ -91,6 +91,8 @@ class VideoEncoder:
         self._av = self._import_av()
         self._options = dict(options or {})
         self._frame_index = 0
+        self._timestamp_offset = 0
+        self._last_timestamp: int | None = None
         self._closed = False
         self._flushed = False
         self._context = self._create_context()
@@ -211,10 +213,15 @@ class VideoEncoder:
                 # FFmpeg normally propagates PTS. This fallback is primarily
                 # for unusual encoders that omit it; it remains monotonic.
                 timestamp = (
-                    (self._frame_index - 1) * VIDEO_CLOCK_RATE // self.config.fps
-                )
+                    self._timestamp_offset
+                    + (self._frame_index - 1) * VIDEO_CLOCK_RATE // self.config.fps
+                ) & 0xFFFFFFFF
             else:
-                timestamp = self._to_rtp_timestamp(pts, Fraction(packet_time_base))
+                timestamp = (
+                    self._timestamp_offset
+                    + self._to_rtp_timestamp(pts, Fraction(packet_time_base))
+                ) & 0xFFFFFFFF
+            self._last_timestamp = timestamp
 
             duration = packet.duration if packet.duration not in (None, 0) else None
             converted.append(
@@ -275,7 +282,16 @@ class VideoEncoder:
         if not isinstance(config, VideoConfig):
             raise TypeError("config must be a VideoConfig instance")
 
+        old_config = self.config
         old_packets = self.flush()
+        frame_step = VIDEO_CLOCK_RATE // old_config.fps
+        if self._last_timestamp is None:
+            self._timestamp_offset = (
+                self._timestamp_offset + self._frame_index * frame_step
+            ) & 0xFFFFFFFF
+        else:
+            self._timestamp_offset = (self._last_timestamp + frame_step) & 0xFFFFFFFF
+        self._last_timestamp = None
         self.config = config
         if options is not None:
             self._options = dict(options)
