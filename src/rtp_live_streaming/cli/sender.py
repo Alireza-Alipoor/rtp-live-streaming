@@ -71,6 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--video-device", default=None, help="Webcam device (Linux: /dev/video0)"
     )
     parser.add_argument(
+        "--video-pixel-format",
+        choices=("mjpeg", "yuyv"),
+        default="mjpeg",
+        help="V4L2 webcam pixel format on Linux (use a format supported by the camera)",
+    )
+    parser.add_argument(
         "--audio-device",
         type=int,
         default=None,
@@ -186,6 +192,14 @@ def _send_video(args: argparse.Namespace, stop_event: threading.Event) -> None:
             width=1280,
             height=720,
             fps=30,
+            # Explicitly request MJPEG on V4L2. Without this, FFmpeg may
+            # negotiate an unsuitable/default camera format even though the
+            # device advertises MJPEG at the requested resolution.
+            options=(
+                {"input_format": args.video_pixel_format}
+                if sys.platform.startswith("linux")
+                else None
+            ),
         )
         encoder = VideoEncoder(config)
         rtp = RTPSender(
