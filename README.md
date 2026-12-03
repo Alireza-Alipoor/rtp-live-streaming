@@ -4,7 +4,7 @@ A Python-based real-time audio/video streaming project built around **RTP over U
 
 The implementation uses PyAV/FFmpeg for media encoding and decoding while keeping RTP packetization, UDP transport, RTCP handling, and receiver-side buffering in the Python codebase.
 
-> **Project status:** This README describes the current source layout and CLI implementation. Some components are present as modules but are not yet fully integrated into the end-to-end command-line workflow. In particular, the current receiver CLI supports H.264 video playback; VP8 receive/decode and live codec switching are not yet exposed as complete end-to-end CLI features.
+> **Project status:** The sender and receiver CLIs support H.264/VP8 video, including runtime video encoding changes through the TCP control channel. The sender's `--interactive-encoding` option exposes bitrate, resolution, frame-rate, and codec changes while RTP continues over the same UDP session.
 
 ## Features
 
@@ -24,8 +24,9 @@ The implementation uses PyAV/FFmpeg for media encoding and decoding while keepin
 
 ### Current integration limitations
 
-- The receiver CLI currently rejects VP8 video because VP8 decoding is not integrated into the video player. Use H.264 for end-to-end video playback.
-- The control and negotiation modules exist, but live codec/encoding changes are not currently exposed as a complete sender/receiver CLI workflow.
+- Runtime video changes require the receiver control server to be reachable over TCP (default port `6000`).
+- The webcam is opened at 1280×720 and 30 fps; the encoder scales and drops frames to meet the active output configuration. The camera must support the requested capture mode.
+- Runtime audio reconfiguration is not yet exposed by the CLI.
 - Capture currently targets live webcam and microphone devices; file-based capture is not exposed by the current CLI.
 - Audio playback requires the optional `sounddevice` dependency. The receiver can still receive and decode audio without playing it by using `--no-audio-playback`.
 
@@ -123,6 +124,35 @@ The sender and receiver defaults are designed to match. If you change a media po
     ├── integration/
     └── unit/
 ```
+
+## Runtime video encoding changes
+
+Start the receiver first, then start the sender with `--interactive-encoding`. Both sides must be able to reach the receiver's TCP control port (default `6000`). The video RTP/RTCP ports remain open throughout a change.
+
+Receiver:
+
+```bash
+uv run python -m rtp_live_streaming.cli.receiver --media video --video-codec h264
+```
+
+Sender:
+
+```bash
+uv run python -m rtp_live_streaming.cli.sender --media video --video-codec h264 --interactive-encoding
+```
+
+At the `encoding>` prompt, enter one or more `key=value` settings:
+
+```text
+encoding> bitrate=2000
+encoding> width=640 height=480 fps=15
+encoding> codec=vp8 bitrate=1000
+encoding> codec=h264 width=1280 height=720 fps=30 bitrate=4000
+```
+
+Supported values are video bitrates `500`, `1000`, `2000`, and `4000` kbps; resolutions `640x480` and `1280x720`; frame rates `15` and `30`; and codecs `h264` and `vp8`. Use `quit` to stop the sender. The receiver acknowledges each configuration before the sender flushes old encoder output and changes the outgoing payload type. The RTP sender retains its SSRC and sequence-number state.
+
+The control port can be changed with `--control-port` on both commands. The receiver's control server listens on the receiver's `--bind-host` interface.
 
 ## Requirements
 
