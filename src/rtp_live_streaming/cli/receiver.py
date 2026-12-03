@@ -9,6 +9,7 @@ and decoded with PyAV; playback uses the optional ``sounddevice`` package.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import signal
 import sys
@@ -19,11 +20,16 @@ from typing import Any
 
 from rtp_live_streaming.common.config import (
     DEFAULT_AUDIO_RTP_PORT,
+    DEFAULT_CONTROL_PORT,
     DEFAULT_JITTER_BUFFER_MS,
     DEFAULT_VIDEO_RTP_PORT,
     SUPPORTED_JITTER_BUFFER_MS,
+    VideoConfig,
 )
 from rtp_live_streaming.common.payload_types import Codec, get_payload_type
+from rtp_live_streaming.control.control_server import ControlServer
+from rtp_live_streaming.control.messages import StreamType
+from rtp_live_streaming.control.negotiation import NegotiationManager
 from rtp_live_streaming.receiver.depacketization.opus import OpusDepacketizer
 from rtp_live_streaming.receiver.depacketization.pcmu import PCMUDepacketizer
 from rtp_live_streaming.receiver.player import VideoPlayer
@@ -140,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--media", choices=("video", "audio", "both"), default="both")
     parser.add_argument("--video-port", type=int, default=DEFAULT_VIDEO_RTP_PORT)
     parser.add_argument("--audio-port", type=int, default=DEFAULT_AUDIO_RTP_PORT)
+    parser.add_argument("--control-port", type=int, default=DEFAULT_CONTROL_PORT)
     parser.add_argument("--video-codec", choices=("h264", "vp8"), default="h264")
     parser.add_argument("--audio-codec", choices=("opus", "pcmu"), default="opus")
     parser.add_argument("--channels", type=int, choices=(1, 2), default=1)
@@ -178,17 +185,14 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         or args.video_port + 1 == args.audio_port
     ):
         parser.error("Video and audio RTP/RTCP ports must not overlap")
+    if not 1 <= args.control_port <= 65535:
+        parser.error("--control-port must be between 1 and 65535")
     if not 12 <= args.max_datagram_size <= 65507:
         parser.error("--max-datagram-size must be between 12 and 65507")
     if args.socket_buffer_size <= 0:
         parser.error("--socket-buffer-size must be positive")
     if args.stats_interval <= 0:
         parser.error("--stats-interval must be positive")
-    if args.video_codec == "vp8" and args.media in ("video", "both"):
-        parser.error(
-            "VP8 receive/decode is not yet integrated: the current "
-            "VideoPlayer supports H.264 only. Use --video-codec h264."
-        )
     if args.audio_codec == "pcmu" and args.channels != 1:
         parser.error("PCMU uses mono audio; set --channels 1")
 
@@ -299,6 +303,8 @@ def _run_video(
 
     player = None
     rtcp = None
+    control_thread = None
+    control_stop = threading.Event()
     try:
         codec = Codec(args.video_codec)
         player = VideoPlayer(
@@ -311,7 +317,10 @@ def _run_video(
             window_name=args.window_name,
             max_datagram_size=args.max_datagram_size,
             socket_buffer_size=args.socket_buffer_size,
-            payload_type_map={get_payload_type(codec): codec},
+            payload_type_map={
+                get_payload_type(Codec.H264): Codec.H264,
+                get_payload_type(Codec.VP8): Codec.VP8,
+            },
         )
         rtcp = RTCPReceiver(
             args.bind_host,
@@ -322,6 +331,44 @@ def _run_video(
         )
         player.start()
         rtcp.start()
+
+        async def serve_control() -> None:
+            async def apply_config(stream: StreamType, config: Any) -> None:
+                if stream is StreamType.VIDEO:
+                    player.allow_codec(config.codec)
+
+            manager = NegotiationManager(
+                video_config=VideoConfig(codec=codec),
+            )
+            server = ControlServer(
+                host=args.bind_host,
+                port=args.control_port,
+                negotiation_manager=manager,
+                on_configure=apply_config,
+            )
+            await server.start()
+            LOG.info(
+                "Control server listening on %s:%d",
+                args.bind_host,
+                args.control_port,
+            )
+            try:
+                await asyncio.to_thread(control_stop.wait)
+            finally:
+                await server.close()
+
+        def control_worker() -> None:
+            try:
+                asyncio.run(serve_control())
+            except Exception as exc:
+                errors.append(exc)
+                LOG.exception("Control server failed")
+                stop_event.set()
+
+        control_thread = threading.Thread(
+            target=control_worker, name="rtp-control-server", daemon=True
+        )
+        control_thread.start()
         LOG.info(
             "Video receiver listening on %s:%d (RTCP %d, %s, PT=%d, jitter=%d ms)",
             args.bind_host,
@@ -349,6 +396,9 @@ def _run_video(
         stop_event.set()
         LOG.exception("Video receiver failed")
     finally:
+        control_stop.set()
+        if control_thread is not None:
+            control_thread.join(timeout=3.0)
         if player is not None:
             player.close()
         if rtcp is not None:

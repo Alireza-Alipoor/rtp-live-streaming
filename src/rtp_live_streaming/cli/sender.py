@@ -8,7 +8,10 @@ separate RTP media streams.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
+import queue
+import shlex
 import signal
 import sys
 import threading
@@ -17,11 +20,14 @@ from typing import Any
 
 from rtp_live_streaming.common.config import (
     DEFAULT_AUDIO_RTP_PORT,
+    DEFAULT_CONTROL_PORT,
     DEFAULT_VIDEO_RTP_PORT,
     AudioConfig,
     VideoConfig,
 )
 from rtp_live_streaming.common.payload_types import Codec
+from rtp_live_streaming.control.control_client import ControlClient
+from rtp_live_streaming.control.messages import MessageType
 from rtp_live_streaming.sender.capture.audio import MicrophoneCapture
 from rtp_live_streaming.sender.capture.video import WebcamCapture
 from rtp_live_streaming.sender.encoding.audio_encoder import AudioEncoder
@@ -52,6 +58,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--video-port", type=int, default=DEFAULT_VIDEO_RTP_PORT)
     parser.add_argument("--audio-port", type=int, default=DEFAULT_AUDIO_RTP_PORT)
+    parser.add_argument("--control-port", type=int, default=DEFAULT_CONTROL_PORT)
+    parser.add_argument(
+        "--interactive-encoding",
+        action="store_true",
+        help=(
+            "Accept runtime video changes: bitrate=2000 width=640 "
+            "height=480 fps=15 codec=vp8"
+        ),
+    )
     parser.add_argument(
         "--video-device", default=None, help="Webcam device (Linux: /dev/video0)"
     )
@@ -90,6 +105,65 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _send_video_config(host: str, port: int, config: VideoConfig) -> None:
+    """Ask the receiver to prepare the new video configuration."""
+
+    async def request() -> None:
+        client = ControlClient(host, port)
+        try:
+            response = await client.configure("video", config)
+            if response.type is not MessageType.CONFIGURE_ACK:
+                reason = response.payload.get(
+                    "reason", "receiver rejected configuration"
+                )
+                raise RuntimeError(str(reason))
+        finally:
+            await client.close()
+
+    asyncio.run(request())
+
+
+def _send_encoded_video(
+    encoded: Any,
+    codec: Codec,
+    rtp: RTPSender,
+    rtcp: RTCPSender,
+    max_datagram_size: int,
+) -> int:
+    """Packetize and send one encoded access unit using the selected codec."""
+    if codec is Codec.H264:
+        payloads = packetize_access_unit(encoded.data, max_datagram_size - 12)
+    else:
+        payloads = packetize_frame(encoded.data, max_datagram_size - 12)
+    packets = rtp.send_packets(
+        ((item.payload, item.marker) for item in payloads), encoded.timestamp
+    )
+    for packet in packets:
+        rtcp.record_packet(packet)
+    return len(packets)
+
+
+def _parse_runtime_video_config(command: str, current: VideoConfig) -> VideoConfig:
+    """Parse whitespace-separated key=value updates into a validated config."""
+    values: dict[str, Any] = {
+        "codec": current.codec,
+        "bitrate_kbps": current.bitrate_kbps,
+        "width": current.width,
+        "height": current.height,
+        "fps": current.fps,
+    }
+    aliases = {"bitrate": "bitrate_kbps"}
+    for token in shlex.split(command):
+        if "=" not in token:
+            raise ValueError(f"Expected key=value, got {token!r}")
+        key, value = token.split("=", 1)
+        key = aliases.get(key, key)
+        if key not in values:
+            raise ValueError(f"Unknown video setting: {key}")
+        values[key] = Codec(value.lower()) if key == "codec" else int(value)
+    return VideoConfig(**values)
+
+
 def _send_video(args: argparse.Namespace, stop_event: threading.Event) -> None:
     config = VideoConfig(
         codec=Codec(args.video_codec),
@@ -107,9 +181,11 @@ def _send_video(args: argparse.Namespace, stop_event: threading.Event) -> None:
     try:
         capture = WebcamCapture(
             args.video_device,
-            width=config.width,
-            height=config.height,
-            fps=config.fps,
+            # Capture at the maximum project resolution/rate. The encoder
+            # performs downscaling and frame-rate selection dynamically.
+            width=1280,
+            height=720,
+            fps=30,
         )
         encoder = VideoEncoder(config)
         rtp = RTPSender(
@@ -138,27 +214,53 @@ def _send_video(args: argparse.Namespace, stop_event: threading.Event) -> None:
             rtp.ssrc,
         )
 
+        frame_index = 0
+        config_queue = getattr(args, "video_config_queue", None)
         for frame in capture.frames():
             if stop_event.is_set():
                 break
+
+            # Apply at most one queued update between captured frames. The
+            # receiver is prepared first; old delayed packets are then sent
+            # with the old PT before the sender changes its RTP payload type.
+            if config_queue is not None:
+                try:
+                    requested = config_queue.get_nowait()
+                except queue.Empty:
+                    requested = None
+                if requested is not None:
+                    _send_video_config(args.host, args.control_port, requested)
+                    old_codec = config.codec
+                    old_packets = encoder.reconfigure(requested)
+                    for encoded in old_packets:
+                        sent_packets += _send_encoded_video(
+                            encoded, old_codec, rtp, rtcp, args.max_datagram_size
+                        )
+                    if requested.codec != old_codec:
+                        rtp.set_codec(requested.codec)
+                    config = requested
+                    frame_index = 0
+                    LOG.info(
+                        "Video encoding changed: %s %dx%d@%dfps %d kbps (PT=%d)",
+                        config.codec.value,
+                        config.width,
+                        config.height,
+                        config.fps,
+                        config.bitrate_kbps,
+                        rtp.payload_type,
+                    )
+
+            # The camera is captured at 30 fps. Drop alternate frames when the
+            # negotiated encoder rate is 15 fps. Reset PTS so the encoder's
+            # time base remains monotonic after a rate change.
+            frame_index += 1
+            if config.fps == 15 and frame_index % 2 == 0:
+                continue
+            frame.pts = None
             for encoded in encoder.encode(frame):
-                if config.codec == Codec.H264:
-                    payloads = packetize_access_unit(
-                        encoded.data,
-                        args.max_datagram_size - 12,
-                    )
-                else:
-                    payloads = packetize_frame(
-                        encoded.data,
-                        args.max_datagram_size - 12,
-                    )
-                packets = rtp.send_packets(
-                    ((item.payload, item.marker) for item in payloads),
-                    encoded.timestamp,
+                sent_packets += _send_encoded_video(
+                    encoded, config.codec, rtp, rtcp, args.max_datagram_size
                 )
-                for packet in packets:
-                    rtcp.record_packet(packet)
-                sent_packets += len(packets)
                 sent_frames += 1
 
         # Drain delayed encoder output on normal stop/end-of-stream.
@@ -327,6 +429,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.video_port >= 65535 or args.audio_port >= 65535:
         parser.error("RTP ports must leave room for the RTCP port (RTP + 1)")
+    if not 1 <= args.control_port <= 65535:
+        parser.error("--control-port must be between 1 and 65535")
+    if args.interactive_encoding and args.media not in ("video", "both"):
+        parser.error("--interactive-encoding requires video media")
     if (
         args.video_port == args.audio_port
         or args.video_port + 1 == args.audio_port
@@ -339,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--rtcp-interval must be positive")
 
     stop_event = threading.Event()
+    args.video_config_queue = queue.Queue() if args.interactive_encoding else None
 
     def request_stop(signum: int, frame: Any) -> None:
         del frame
@@ -371,9 +478,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         for worker in workers:
             worker.start()
-        while any(worker.is_alive() for worker in workers):
-            for worker in workers:
-                worker.join(timeout=0.2)
+        if args.interactive_encoding:
+            print(
+                "Runtime video settings: bitrate=500|1000|2000|4000 "
+                "width=640|1280 height=480|720 fps=15|30 codec=h264|vp8\n"
+                "Enter key=value updates (e.g. bitrate=2000 fps=15), or 'quit'."
+            )
+            current = VideoConfig(
+                codec=Codec(args.video_codec),
+                bitrate_kbps=args.video_bitrate,
+                width=args.width,
+                height=args.height,
+                fps=args.fps,
+            )
+            while (
+                any(worker.is_alive() for worker in workers) and not stop_event.is_set()
+            ):
+                try:
+                    command = input("encoding> ").strip()
+                except EOFError:
+                    break
+                if command.lower() in {"quit", "exit"}:
+                    break
+                if not command:
+                    continue
+                try:
+                    current = _parse_runtime_video_config(command, current)
+                    args.video_config_queue.put(current)
+                    print(
+                        f"Queued: {current.codec.value} "
+                        f"{current.width}x{current.height} "
+                        f"@{current.fps} fps, {current.bitrate_kbps} kbps"
+                    )
+                except (ValueError, TypeError) as exc:
+                    print(f"Invalid encoding update: {exc}")
+        else:
+            while any(worker.is_alive() for worker in workers):
+                for worker in workers:
+                    worker.join(timeout=0.2)
     except KeyboardInterrupt:
         stop_event.set()
     finally:
