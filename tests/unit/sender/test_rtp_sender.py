@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from unittest.mock import Mock
 
 import pytest
@@ -19,7 +20,7 @@ def udp_socket() -> Mock:
 
 
 @pytest.fixture
-def sender(udp_socket: Mock) -> RTPSender:
+def sender(udp_socket: Mock) -> Generator[RTPSender, None, None]:
     instance = RTPSender(
         "127.0.0.1",
         5004,

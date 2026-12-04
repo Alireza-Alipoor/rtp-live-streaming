@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Generator
 from unittest.mock import Mock
 
 import pytest
@@ -68,7 +69,9 @@ def fake_socket() -> FakeDatagramSocket:
 
 
 @pytest.fixture
-def receiver(fake_socket: FakeDatagramSocket) -> RTPReceiver:
+def receiver(
+    fake_socket: FakeDatagramSocket,
+) -> Generator[RTPReceiver, None, None]:
     instance = RTPReceiver(
         bind_host="127.0.0.1",
         bind_port=5004,
